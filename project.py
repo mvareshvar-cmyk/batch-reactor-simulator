@@ -147,11 +147,33 @@ html, body, [class*="css"] {
     color: #4B5563;
     margin-top: 0.25rem;
 }
-
 /* Sidebar styling */
 section[data-testid="stSidebar"] {
-    background-color: #F9FAFB;
-    border-right: 1px solid #E5E7EB;
+    background: linear-gradient(180deg, #1E1B18 0%, #3B0D11 65%, #581318 100%);
+    border-right: 2px solid rgba(245, 158, 11, 0.45);
+}
+
+section[data-testid="stSidebar"] h1,
+section[data-testid="stSidebar"] h2,
+section[data-testid="stSidebar"] h3 {
+    color: #FDE68A !important;
+}
+
+section[data-testid="stSidebar"] label,
+section[data-testid="stSidebar"] p,
+section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] {
+    color: #F3F4F6 !important;
+}
+
+/* Keep dropdown & number input text dark inside white input boxes */
+section[data-testid="stSidebar"] [data-baseweb="select"] span,
+section[data-testid="stSidebar"] input {
+    color: #111827 !important;
+}
+
+section[data-testid="stSidebar"] hr {
+    border-color: rgba(245, 158, 11, 0.3) !important;
+}
 }
 
 /* Footer */

@@ -1,0 +1,25 @@
+# Theme for the batch reactor simulator.
+# Keep this file at  .streamlit/config.toml  in the repository root (next to project.py).
+
+[theme]
+# A fixed light main area, so the charts and cards look the same for every viewer,
+# including people whose browser or system is set to dark mode.
+base = "light"
+primaryColor = "#B91C1C"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F3F4F6"
+textColor = "#111827"
+borderColor = "#E5E7EB"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap, sans-serif"
+codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&display=swap, monospace"
+
+[theme.sidebar]
+# Dark maroon sidebar: light text and gold controls so every label and value is readable.
+backgroundColor = "#3B0D11"
+secondaryBackgroundColor = "#5C1A20"
+textColor = "#F9FAFB"
+primaryColor = "#F59E0B"
+borderColor = "#A8742A"
+
+[client]
+toolbarMode = "minimal"

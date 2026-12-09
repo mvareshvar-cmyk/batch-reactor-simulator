@@ -1,10 +1,12 @@
 import base64
 import inspect
+import json
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
 
 # ---------------------------------------------------------
 # 0. PAGE CONFIG AND INSTITUTIONAL STYLING
@@ -657,11 +659,663 @@ def limit_y_axis(fig: go.Figure, series: dict, low: float, high: float) -> bool:
     return True
 
 
+# ---------------------------------------------------------
+# 5a. LIVE REACTOR VIEWS (2D AND 3D)
+# ---------------------------------------------------------
+# Two animated tanks drawn in the browser. Python does all the numerics: the
+# concentration profiles computed above are handed to each page as JSON, and the
+# JavaScript below only draws them (it never integrates the ODE).
+REACTOR_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif; color: #111827; background: #FFFFFF; }
+  .wrap { display: flex; gap: 18px; align-items: stretch; }
+  .tank-panel { flex: 0 0 44%; min-width: 0; border: 1px solid #E5E7EB; border-radius: 12px; padding: 8px 8px 4px 8px; }
+  .side-panel { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+  canvas { display: block; width: 100%; }
+  #tank { height: 400px; }
+  #curve { height: 262px; }
+  .readouts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .tile { border: 1px solid #E5E7EB; border-top: 4px solid #B91C1C; border-radius: 10px; padding: 8px 10px; min-width: 0; }
+  .tile:nth-child(2) { border-top-color: #0D9488; } .tile:nth-child(3) { border-top-color: #D97706; } .tile:nth-child(4) { border-top-color: #2563EB; }
+  .tile .lab { font-size: 12.5px; font-weight: 600; color: #4B5563; }
+  .tile .val { font-family: 'JetBrains Mono', monospace; font-size: 19px; font-weight: 700; white-space: nowrap; }
+  .tile .unit { font-size: 12px; color: #4B5563; }
+  .curve-panel { border: 1px solid #E5E7EB; border-radius: 12px; padding: 8px; flex: 1 1 auto; }
+  .banner { display: none; margin-top: 6px; padding: 7px 10px; border-radius: 6px; background: #FCE4E4; color: #9A1418; font-size: 13.5px; font-weight: 600; }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-top: 12px; padding: 10px 12px;
+              border-radius: 12px; background: linear-gradient(135deg, #1E1B18 0%, #3B0D11 55%, #7F1D1D 100%); color: #F9FAFB; }
+  button { font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; border-radius: 8px; padding: 7px 14px;
+           border: 1px solid rgba(245,158,11,0.6); background: transparent; color: #FDE68A; }
+  button.primary { background: #F59E0B; color: #1E1B18; border-color: #F59E0B; min-width: 86px; }
+  button[aria-pressed="true"] { background: #FDE68A; color: #1E1B18; border-color: #FDE68A; }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid #FFFFFF; outline-offset: 2px; }
+  .group { display: flex; align-items: center; gap: 6px; }
+  .group .glab { font-size: 13px; color: #E5E7EB; margin-right: 2px; }
+  input[type=range] { flex: 1 1 180px; min-width: 140px; accent-color: #F59E0B; }
+  select { font: inherit; font-size: 14px; padding: 6px 8px; border-radius: 8px; border: 1px solid rgba(245,158,11,0.6); background: #3B0D11; color: #FDE68A; }
+  @media (max-width: 760px) {
+    .wrap { flex-direction: column; } .tank-panel { flex: 1 1 auto; } .readouts { grid-template-columns: repeat(2, 1fr); }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="tank-panel">
+    <canvas id="tank" role="img" aria-label="Animated batch reactor: particles of A turn into B as conversion rises"></canvas>
+    <div class="banner" id="banner"></div>
+  </div>
+  <div class="side-panel">
+    <div class="readouts">
+      <div class="tile"><div class="lab">Time</div><div class="val" id="r_t">0.0</div><div class="unit">min</div></div>
+      <div class="tile"><div class="lab">Concentration</div><div class="val" id="r_c">0</div><div class="unit">C<sub>A</sub>, mol/L</div></div>
+      <div class="tile"><div class="lab">Conversion</div><div class="val" id="r_x">0</div><div class="unit">X<sub>A</sub>, %</div></div>
+      <div class="tile"><div class="lab">Reaction rate</div><div class="val" id="r_r">0</div><div class="unit">−r<sub>A</sub>, mol/(L·min)</div></div>
+    </div>
+    <div class="curve-panel"><canvas id="curve" role="img" aria-label="Concentration against time with a marker at the current time"></canvas></div>
+  </div>
+</div>
+<div class="controls">
+  <button class="primary" id="play">Play</button>
+  <button id="restart">Restart</button>
+  <input type="range" id="scrub" min="0" max="1000" value="0" aria-label="Reaction time">
+  <div class="group"><span class="glab">Speed</span>
+    <select id="speed" aria-label="Playback speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
+  </div>
+  <div class="group" id="sources"><span class="glab">Follow</span></div>
+</div>
+
+<script>
+// ---------------------------------------------------------------------------
+// Everything numerical arrives from Python in DATA. This script only DRAWS it:
+// it never integrates the ODE. Between two solver time points the value is
+// linearly interpolated so the motion is smooth.
+// ---------------------------------------------------------------------------
+const DATA = __PAYLOAD__;
+const SRC_COLOR = { Exact: "#111827", Euler: "#D97706", Heun: "#0D9488", RK4: "#B91C1C" };
+const COL_A = "#B91C1C", COL_B = "#2563EB";
+const N_PARTICLES = 240;
+const RUN_SECONDS = 14;                       // length of a full run at 1x speed
+
+const state = { tau: 0, playing: false, speed: 1, source: "Exact", angle: 0, last: null };
+window.__reactor = state;                     // exposed for testing
+
+// ---- value of a series at time tau (null once the method has diverged)
+function valueAt(series, tau) {
+  const t = series.t, c = series.C;
+  let lo = 0, hi = t.length - 1;
+  if (tau >= t[hi]) return c[hi];
+  while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (t[mid] <= tau) lo = mid; else hi = mid; }
+  if (c[lo] === null || c[hi] === null) return null;
+  const w = (tau - t[lo]) / (t[hi] - t[lo]);
+  return c[lo] + w * (c[hi] - c[lo]);
+}
+function current() {
+  const C = valueAt(DATA.series[state.source], state.tau);
+  if (C === null) return { C: null, X: null, rate: null };
+  return { C: C, X: 1 - C / DATA.C0, rate: DATA.k * Math.pow(C, DATA.order) };
+}
+
+// ---- particles: each has a fixed threshold; it shows as B once conversion passes it,
+//      so the fraction of B particles always equals the computed conversion
+function seeded(seed) { return function () { seed = (seed * 1664525 + 1013904223) % 4294967296; return seed / 4294967296; }; }
+const rnd = seeded(20261209);
+const order = Array.from({ length: N_PARTICLES }, (_, i) => i);
+for (let i = N_PARTICLES - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [order[i], order[j]] = [order[j], order[i]]; }
+const particles = order.map(rank => ({ x: rnd(), y: rnd(), u: (rank + 0.5) / N_PARTICLES }));
+function countB(X) { if (X === null) return null; let n = 0; for (const p of particles) if (X > p.u) n++; return n; }
+window.__countB = () => countB(current().X);
+
+function moveParticles(dtSec) {
+  // two circulation loops, as a stirrer produces in a tank, plus a little random jitter;
+  // faster at higher temperature (illustrative only)
+  const stir = 0.16 * Math.sqrt(DATA.T / 300) * state.speed;
+  for (const p of particles) {
+    const vx = Math.sin(2 * Math.PI * p.x) * Math.cos(Math.PI * p.y) * 0.5;
+    const vy = -2 * Math.cos(2 * Math.PI * p.x) * Math.sin(Math.PI * p.y) * 0.5;
+    p.x += (vx * stir + (Math.random() - 0.5) * 0.5 * stir) * dtSec;
+    p.y += (vy * stir + (Math.random() - 0.5) * 0.5 * stir) * dtSec;
+    if (p.x < 0.02) p.x = 0.02 + Math.random() * 0.02; if (p.x > 0.98) p.x = 0.98 - Math.random() * 0.02;
+    if (p.y < 0.02) p.y = 0.02 + Math.random() * 0.02; if (p.y > 0.98) p.y = 0.98 - Math.random() * 0.02;
+  }
+}
+
+// ---- canvas helpers
+function setup(canvas) {
+  const dpr = window.devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
+  const ctx = canvas.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+  return [ctx, w, h];
+}
+const FONT = "'Inter', 'Segoe UI', Helvetica, Arial, sans-serif";
+function jacketColor(T) {                    // blue (cold) through purple to red (hot) over the slider range 270-450 K
+  const f = Math.min(1, Math.max(0, (T - 270) / 180));
+  return "hsl(" + Math.round(215 + f * 145) + ", 72%, 50%)";
+}
+function vesselPath(ctx, x0, x1, y0, y1, r) {
+  ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x0, y1 - r); ctx.quadraticCurveTo(x0, y1, x0 + r, y1);
+  ctx.lineTo(x1 - r, y1); ctx.quadraticCurveTo(x1, y1, x1, y1 - r); ctx.lineTo(x1, y0); ctx.closePath();
+}
+
+function drawTank(cur) {
+  const [ctx, W, H] = setup(document.getElementById("tank"));
+  const x0 = W * 0.17, x1 = W * 0.83, y0 = 62, y1 = H - 62, r = 44, yl = y0 + 0.16 * (y1 - y0);
+  const bad = cur.C === null || cur.X > 1 + 1e-9 || cur.X < -1e-9;
+
+  // heating / cooling jacket
+  ctx.fillStyle = jacketColor(DATA.T); ctx.globalAlpha = 0.9;
+  vesselPath(ctx, x0 - 13, x1 + 13, yl + 6, y1 + 13, r + 12); ctx.fill(); ctx.globalAlpha = 1;
+  // vessel and liquid
+  vesselPath(ctx, x0, x1, y0, y1, r); ctx.fillStyle = "#FFFFFF"; ctx.fill();
+  ctx.save(); vesselPath(ctx, x0, x1, y0, y1, r); ctx.clip();
+  ctx.fillStyle = bad ? "#FDECEC" : "#F3F6FB"; ctx.fillRect(x0, yl, x1 - x0, y1 - yl);
+  ctx.strokeStyle = "#9CA3AF"; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x0, yl); ctx.lineTo(x1, yl); ctx.stroke();
+  // particles: A = circle, B = square, so the two never rely on colour alone
+  const X = cur.X === null ? state.lastX : Math.min(1, Math.max(0, cur.X));
+  if (cur.X !== null) state.lastX = X;
+  const px0 = x0 + 7, pw = x1 - x0 - 14, py0 = yl + 7, ph = y1 - yl - 14;
+  for (const p of particles) {
+    const px = px0 + p.x * pw, py = py0 + p.y * ph;
+    if (X > p.u) { ctx.fillStyle = COL_B; ctx.fillRect(px - 3.4, py - 3.4, 6.8, 6.8); }
+    else { ctx.fillStyle = COL_A; ctx.beginPath(); ctx.arc(px, py, 3.7, 0, 2 * Math.PI); ctx.fill(); }
+  }
+  ctx.restore();
+  vesselPath(ctx, x0, x1, y0, y1, r); ctx.strokeStyle = "#111827"; ctx.lineWidth = 2.2; ctx.stroke();
+  // stirrer: shaft, motor and a two-blade impeller whose apparent width follows the rotation angle
+  const cx = (x0 + x1) / 2, yi = y1 - 0.30 * (y1 - yl), bw = (x1 - x0) * 0.2 * Math.cos(state.angle);
+  ctx.strokeStyle = "#374151"; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(cx, y0 - 22); ctx.lineTo(cx, yi); ctx.stroke();
+  ctx.fillStyle = "#374151"; ctx.fillRect(cx - bw, yi - 7, 2 * bw, 14);
+  ctx.fillStyle = "#3B0D11"; ctx.fillRect(cx - 22, y0 - 44, 44, 24);
+  ctx.strokeStyle = "#111827"; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x0 - 8, y0); ctx.lineTo(x1 + 8, y0); ctx.stroke();
+
+  // labels
+  ctx.fillStyle = "#111827"; ctx.font = "600 13.5px " + FONT; ctx.textAlign = "left";
+  ctx.fillText("Batch reactor, " + (DATA.order === 1 ? "A → B" : "2A → B"), 6, 18);
+  ctx.font = "500 12.5px " + FONT; ctx.fillStyle = "#4B5563";
+  ctx.fillText("Jacket " + DATA.T.toFixed(0) + " K", 6, 36);
+  ctx.fillStyle = jacketColor(DATA.T); ctx.fillRect(6 + ctx.measureText("Jacket " + DATA.T.toFixed(0) + " K").width + 6, 26, 12, 12);
+  // legend with live counts
+  const nB = countB(X), nA = N_PARTICLES - nB, ly = H - 22;
+  ctx.font = "600 13px " + FONT; ctx.textAlign = "left";
+  ctx.fillStyle = COL_A; ctx.beginPath(); ctx.arc(14, ly - 4, 5, 0, 2 * Math.PI); ctx.fill();
+  ctx.fillStyle = "#111827"; ctx.fillText("A unreacted: " + nA, 25, ly);
+  const off = W / 2 + 4;
+  ctx.fillStyle = COL_B; ctx.fillRect(off, ly - 9, 10, 10);
+  ctx.fillStyle = "#111827"; ctx.fillText("B formed: " + nB, off + 16, ly);
+
+  const banner = document.getElementById("banner");
+  if (cur.C === null) { banner.style.display = "block"; banner.textContent = "✕ " + state.source + " has diverged at this step size. No physical state to show."; }
+  else if (bad) { banner.style.display = "block"; banner.textContent = "✕ Non-physical result from " + state.source + ": C_A = " + cur.C.toFixed(3) + " mol/L is outside 0 to C_A0."; }
+  else banner.style.display = "none";
+}
+
+function niceTicks(lo, hi, n) {
+  const span = hi - lo, raw = span / n, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => span / s <= n) || 10 * mag;
+  const out = []; for (let v = Math.ceil(lo / step - 1e-9) * step; v <= hi + 1e-9; v += step) out.push(Math.abs(v) < 1e-12 ? 0 : v);
+  return out;
+}
+function drawCurve(cur) {
+  const [ctx, W, H] = setup(document.getElementById("curve"));
+  const L = 52, R = 14, T = 26, B = 38, sel = DATA.series[state.source], ex = DATA.series.Exact;
+  const vals = sel.C.filter(v => v !== null);
+  const lo = Math.max(Math.min(0, Math.min(...vals)), -1.5 * DATA.C0), hi = Math.min(Math.max(DATA.C0, Math.max(...vals)), 2.5 * DATA.C0) * 1.06;
+  const X = t => L + (t / DATA.tEnd) * (W - L - R), Y = c => T + (hi - c) / (hi - lo) * (H - T - B);
+  ctx.font = "12px " + FONT; ctx.lineWidth = 1;
+  for (const v of niceTicks(lo, hi, 5)) {
+    ctx.strokeStyle = v === 0 ? "#9CA3AF" : "#E5E7EB"; ctx.beginPath(); ctx.moveTo(L, Y(v)); ctx.lineTo(W - R, Y(v)); ctx.stroke();
+    ctx.fillStyle = "#4B5563"; ctx.textAlign = "right"; ctx.fillText(+v.toFixed(3), L - 7, Y(v) + 4);
+  }
+  for (const v of niceTicks(0, DATA.tEnd, 6)) { ctx.fillStyle = "#4B5563"; ctx.textAlign = "center"; ctx.fillText(+v.toFixed(2), X(v), H - B + 17); }
+  ctx.strokeStyle = "#9CA3AF"; ctx.beginPath(); ctx.moveTo(L, T); ctx.lineTo(L, H - B); ctx.lineTo(W - R, H - B); ctx.stroke();
+  ctx.fillStyle = "#111827"; ctx.font = "500 12.5px " + FONT; ctx.textAlign = "center"; ctx.fillText("Time t (min)", (L + W - R) / 2, H - 5);
+  ctx.textAlign = "left"; ctx.fillText("C", 4, 14); const cw = ctx.measureText("C").width;
+  ctx.font = "500 9.5px " + FONT; ctx.fillText("A", 4 + cw, 17); const aw = ctx.measureText("A").width;
+  ctx.font = "500 12.5px " + FONT; ctx.fillText(" (mol/L)", 4 + cw + aw, 14);
+
+  function line(series, color, width, markers) {
+    ctx.save(); ctx.beginPath(); ctx.rect(L, T - 4, W - L - R, H - T - B + 8); ctx.clip();
+    ctx.strokeStyle = color; ctx.lineWidth = width; ctx.beginPath(); let pen = false;
+    for (let i = 0; i < series.t.length; i++) { if (series.C[i] === null) break; const x = X(series.t[i]), y = Y(series.C[i]); if (pen) ctx.lineTo(x, y); else { ctx.moveTo(x, y); pen = true; } }
+    ctx.stroke();
+    if (markers) for (let i = 0; i < series.t.length; i++) { if (series.C[i] === null) break;
+      ctx.fillStyle = color; ctx.beginPath(); ctx.arc(X(series.t[i]), Y(series.C[i]), 3.6, 0, 2 * Math.PI); ctx.fill(); ctx.strokeStyle = "#FFFFFF"; ctx.lineWidth = 1.2; ctx.stroke(); }
+    ctx.restore();
+  }
+  line(ex, SRC_COLOR.Exact, state.source === "Exact" ? 2.4 : 1.6, false);
+  if (state.source !== "Exact") line(sel, SRC_COLOR[state.source], 1.6, sel.t.length <= 61);
+  // legend
+  ctx.font = "600 12.5px " + FONT; ctx.textAlign = "right"; let lx = W - R;
+  const items = state.source === "Exact" ? ["Exact"] : [state.source, "Exact"];
+  for (const name of items) { ctx.fillStyle = "#111827"; ctx.fillText(name, lx, 14); lx -= ctx.measureText(name).width + 6;
+    ctx.strokeStyle = SRC_COLOR[name]; ctx.lineWidth = 2.4; ctx.beginPath(); ctx.moveTo(lx - 18, 10); ctx.lineTo(lx, 10); ctx.stroke(); lx -= 32; }
+  // marker at the current time
+  const xm = X(state.tau); ctx.strokeStyle = "#7F1D1D"; ctx.lineWidth = 1.2; ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.moveTo(xm, T); ctx.lineTo(xm, H - B); ctx.stroke(); ctx.setLineDash([]);
+  if (cur.C !== null) { const ym = Math.min(H - B + 4, Math.max(T - 4, Y(cur.C)));
+    ctx.fillStyle = "#F59E0B"; ctx.strokeStyle = "#7F1D1D"; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(xm, ym, 6, 0, 2 * Math.PI); ctx.fill(); ctx.stroke(); }
+}
+
+function sig(v, n) { return v === null ? "diverged" : (Math.abs(v) >= 1000 || (Math.abs(v) < 0.001 && v !== 0) ? v.toExponential(2) : (+v.toPrecision(n)).toString()).replace("-", "−"); }
+function render() {
+  const cur = current();
+  drawTank(cur); drawCurve(cur);
+  document.getElementById("r_t").textContent = state.tau.toFixed(DATA.tEnd >= 50 ? 1 : 2);
+  document.getElementById("r_c").textContent = sig(cur.C, 4);
+  document.getElementById("r_x").textContent = cur.X === null ? "diverged" : (cur.X * 100).toFixed(1).replace("-", "−");
+  document.getElementById("r_r").textContent = sig(cur.rate, 3);
+  document.getElementById("scrub").value = Math.round(1000 * state.tau / DATA.tEnd);
+}
+
+// ---- animation loop: advances time only while playing
+function frame(now) {
+  if (state.playing) {
+    const dt = state.last === null ? 0 : Math.min(0.05, (now - state.last) / 1000);
+    state.tau += dt * state.speed * DATA.tEnd / RUN_SECONDS;
+    state.angle += dt * state.speed * 7;
+    moveParticles(dt);
+    if (state.tau >= DATA.tEnd) { state.tau = DATA.tEnd; setPlaying(false); }
+    render();
+  }
+  state.last = now; requestAnimationFrame(frame);
+}
+function setPlaying(on) {
+  state.playing = on; state.last = null;
+  document.getElementById("play").textContent = on ? "Pause" : (state.tau >= DATA.tEnd ? "Replay" : "Play");
+}
+document.getElementById("play").addEventListener("click", () => { if (!state.playing && state.tau >= DATA.tEnd) state.tau = 0; setPlaying(!state.playing); render(); });
+document.getElementById("restart").addEventListener("click", () => { state.tau = 0; setPlaying(false); render(); });
+document.getElementById("scrub").addEventListener("input", e => { state.tau = DATA.tEnd * e.target.value / 1000; setPlaying(false); render(); });
+document.getElementById("speed").addEventListener("change", e => { state.speed = parseFloat(e.target.value); });
+const srcBox = document.getElementById("sources");
+for (const name of ["Exact", "Euler", "Heun", "RK4"]) {
+  const b = document.createElement("button"); b.textContent = name; b.setAttribute("aria-pressed", name === state.source);
+  b.addEventListener("click", () => { state.source = name; for (const o of srcBox.querySelectorAll("button")) o.setAttribute("aria-pressed", o.textContent === name); render(); });
+  srcBox.appendChild(b);
+}
+window.addEventListener("resize", render);
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(render);
+render();
+// start playing unless the viewer has asked their device for reduced motion
+if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) setPlaying(true);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
+"""
+
+# The 3D view uses the three.js library, loaded from a public CDN by the viewer's browser.
+REACTOR_3D_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif; color: #111827; background: #FFFFFF; }
+  .wrap { display: flex; gap: 16px; align-items: stretch; }
+  .stage { position: relative; flex: 1 1 0; min-width: 0; height: 520px; border: 1px solid #E5E7EB; border-radius: 12px; overflow: hidden;
+           background: radial-gradient(ellipse at 50% 35%, #FFFFFF 0%, #F3F4F6 70%, #E5E7EB 100%); }
+  #view { display: block; width: 100%; height: 100%; cursor: grab; touch-action: pan-y; }
+  #view.dragging { cursor: grabbing; }
+  .overlay { position: absolute; pointer-events: none; }
+  .title { left: 14px; top: 12px; font-size: 14px; font-weight: 600; }
+  .title .sub { font-size: 12.5px; font-weight: 500; color: #4B5563; margin-top: 3px; display: flex; align-items: center; gap: 6px; }
+  .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; }
+  .hint { right: 14px; top: 12px; font-size: 12.5px; color: #4B5563; }
+  .legend { left: 14px; bottom: 12px; font-size: 13.5px; font-weight: 600; display: flex; gap: 20px; }
+  .legend span { display: inline-flex; align-items: center; gap: 7px; }
+  .dotA { width: 12px; height: 12px; border-radius: 50%; background: #B91C1C; display: inline-block; }
+  .boxB { width: 11px; height: 11px; background: #2563EB; display: inline-block; }
+  .banner { display: none; left: 14px; right: 14px; bottom: 44px; padding: 7px 10px; border-radius: 6px; background: #FCE4E4; color: #9A1418; font-size: 13.5px; font-weight: 600; }
+  .fail { display: none; left: 0; right: 0; top: 45%; text-align: center; font-size: 14px; color: #4B5563; padding: 0 20px; }
+  .tiles { flex: 0 0 200px; display: flex; flex-direction: column; gap: 10px; }
+  .tile { border: 1px solid #E5E7EB; border-top: 4px solid #B91C1C; border-radius: 10px; padding: 9px 12px; flex: 1 1 0; display: flex; flex-direction: column; justify-content: center; min-width: 0; }
+  .tile:nth-child(2) { border-top-color: #0D9488; } .tile:nth-child(3) { border-top-color: #D97706; } .tile:nth-child(4) { border-top-color: #2563EB; }
+  .tile .lab { font-size: 12.5px; font-weight: 600; color: #4B5563; }
+  .tile .val { font-family: 'JetBrains Mono', monospace; font-size: 22px; font-weight: 700; white-space: nowrap; }
+  .tile .unit { font-size: 12px; color: #4B5563; }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-top: 12px; padding: 10px 12px;
+              border-radius: 12px; background: linear-gradient(135deg, #1E1B18 0%, #3B0D11 55%, #7F1D1D 100%); color: #F9FAFB; }
+  button { font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; border-radius: 8px; padding: 7px 14px;
+           border: 1px solid rgba(245,158,11,0.6); background: transparent; color: #FDE68A; }
+  button.primary { background: #F59E0B; color: #1E1B18; border-color: #F59E0B; min-width: 86px; }
+  button[aria-pressed="true"] { background: #FDE68A; color: #1E1B18; border-color: #FDE68A; }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid #FFFFFF; outline-offset: 2px; }
+  .group { display: flex; align-items: center; gap: 6px; }
+  .group .glab { font-size: 13px; color: #E5E7EB; margin-right: 2px; }
+  input[type=range] { flex: 1 1 160px; min-width: 130px; accent-color: #F59E0B; }
+  select { font: inherit; font-size: 14px; padding: 6px 8px; border-radius: 8px; border: 1px solid rgba(245,158,11,0.6); background: #3B0D11; color: #FDE68A; }
+  @media (max-width: 760px) {
+    .wrap { flex-direction: column; } .stage { flex: none; height: 440px; }
+    .tiles { flex: none; display: grid; grid-template-columns: repeat(2, 1fr); } .hint { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="stage">
+    <canvas id="view" role="img" aria-label="Three-dimensional batch reactor: spheres of A turn into cubes of B as conversion rises. Drag to rotate."></canvas>
+    <div class="overlay title"><div id="ttl"></div><div class="sub"><span id="jlab"></span><span class="swatch" id="jsw"></span></div></div>
+    <div class="overlay hint">Drag to rotate</div>
+    <div class="overlay banner" id="banner"></div>
+    <div class="overlay legend"><span><i class="dotA"></i><span id="nA"></span></span><span><i class="boxB"></i><span id="nB"></span></span></div>
+    <div class="overlay fail" id="fail">The 3D view could not start. It needs WebGL and an internet connection to load the three.js library. The 2D Live reactor tab shows the same run.</div>
+  </div>
+  <div class="tiles">
+    <div class="tile"><div class="lab">Time</div><div class="val" id="r_t">0.0</div><div class="unit">min</div></div>
+    <div class="tile"><div class="lab">Concentration</div><div class="val" id="r_c">0</div><div class="unit">C<sub>A</sub>, mol/L</div></div>
+    <div class="tile"><div class="lab">Conversion</div><div class="val" id="r_x">0</div><div class="unit">X<sub>A</sub>, %</div></div>
+    <div class="tile"><div class="lab">Reaction rate</div><div class="val" id="r_r">0</div><div class="unit">−r<sub>A</sub>, mol/(L·min)</div></div>
+  </div>
+</div>
+<div class="controls">
+  <button class="primary" id="play">Play</button>
+  <button id="restart">Restart</button>
+  <input type="range" id="scrub" min="0" max="1000" value="0" aria-label="Reaction time">
+  <div class="group"><span class="glab">Speed</span>
+    <select id="speed" aria-label="Playback speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
+  </div>
+  <div class="group" id="sources"><span class="glab">Follow</span></div>
+  <button id="resetview">Reset view</button>
+</div>
+
+<script>
+  // if the 3D library or WebGL is unavailable, say so instead of showing an empty box
+  setTimeout(function () { if (!window.__reactor3d) document.getElementById("fail").style.display = "block"; }, 7000);
+</script>
+<script type="module">
+// ---------------------------------------------------------------------------
+// Everything numerical arrives from Python in DATA. This script only DRAWS it
+// in 3D with the three.js library: it never integrates the ODE. Between two
+// solver time points the value is linearly interpolated so the motion is smooth.
+// ---------------------------------------------------------------------------
+import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js";
+
+const DATA = __PAYLOAD__;
+const N_PARTICLES = 300;
+const RUN_SECONDS = 14;                        // length of a full run at 1x speed
+const R = 1.0, H = 2.0, LEVEL = 1.55, DISH = 0.36, IMPELLER_Y = 0.42;   // vessel geometry (arbitrary units)
+
+const state = { tau: 0, playing: false, speed: 1, source: "Exact", last: null, started: false, lastX: 0,
+                az: 0.7, pol: 1.18, autoRotate: true };
+
+// ---- value of a series at time tau (null once the method has diverged)
+function valueAt(series, tau) {
+  const t = series.t, c = series.C;
+  let lo = 0, hi = t.length - 1;
+  if (tau >= t[hi]) return c[hi];
+  while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (t[mid] <= tau) lo = mid; else hi = mid; }
+  if (c[lo] === null || c[hi] === null) return null;
+  const w = (tau - t[lo]) / (t[hi] - t[lo]);
+  return c[lo] + w * (c[hi] - c[lo]);
+}
+function current() {
+  const C = valueAt(DATA.series[state.source], state.tau);
+  if (C === null) return { C: null, X: null, rate: null };
+  return { C: C, X: 1 - C / DATA.C0, rate: DATA.k * Math.pow(C, DATA.order) };
+}
+
+// ---- particles: each has a fixed threshold; it shows as B once conversion passes it,
+//      so the fraction of B particles always equals the computed conversion
+function seeded(seed) { return function () { seed = (seed * 1664525 + 1013904223) % 4294967296; return seed / 4294967296; }; }
+const rnd = seeded(20261209);
+const rank = Array.from({ length: N_PARTICLES }, (_, i) => i);
+for (let i = N_PARTICLES - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [rank[i], rank[j]] = [rank[j], rank[i]]; }
+// position in cylinder coordinates: q = (radius fraction) squared, th = angle, v = height fraction.
+// Working in q instead of radius keeps the particles evenly spread through the volume.
+const particles = rank.map(k => ({ q: rnd(), th: rnd() * 2 * Math.PI, v: rnd(), u: (k + 0.5) / N_PARTICLES, spin: rnd() * 6.28 }));
+function countB(X) { let n = 0; for (const p of particles) if (X > p.u) n++; return n; }
+
+function moveParticles(dt) {
+  // swirl around the shaft (fastest at impeller height) plus one circulation loop
+  // down the centre and up the wall, plus a little random jitter. Illustrative only.
+  const stir = 0.55 * Math.sqrt(DATA.T / 300) * state.speed;
+  const reflect = x => (x < 0 ? -x : (x > 1 ? 2 - x : x));       // bounce off the walls
+  for (const p of particles) {
+    const swirl = 0.5 + 1.6 * Math.exp(-Math.pow((p.v - 0.28) / 0.3, 2));
+    p.th += swirl * stir * dt * (1.15 - 0.6 * p.q);
+    p.q = reflect(p.q + (-Math.sin(Math.PI * p.q) * Math.cos(Math.PI * p.v) * 0.20 * stir + (Math.random() - 0.5) * 0.9 * stir) * dt);
+    p.v = reflect(p.v + (Math.cos(Math.PI * p.q) * Math.sin(Math.PI * p.v) * 0.20 * stir + (Math.random() - 0.5) * 0.9 * stir) * dt);
+    p.spin += dt * stir * 2;
+  }
+}
+function particleXYZ(p, out) {
+  const r = (0.06 + 0.94 * Math.sqrt(p.q)) * (R - 0.09);
+  const floor = -DISH * 0.9 * Math.sqrt(Math.max(0, 1 - Math.pow(r / R, 2))) + 0.06;   // follow the dished bottom
+  out.set(r * Math.cos(p.th), floor + p.v * (LEVEL - 0.06 - floor), r * Math.sin(p.th));
+}
+
+// ---- scene
+const canvas = document.getElementById("view");
+const renderer = new THREE.WebGLRenderer({ canvas: canvas, antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 50);
+const TARGET = new THREE.Vector3(0, 0.82, 0), DIST = 6.5;
+scene.add(new THREE.HemisphereLight(0xffffff, 0xcfd4dc, 1.25));
+const sun = new THREE.DirectionalLight(0xffffff, 2.0); sun.position.set(3.5, 6, 4.5); scene.add(sun);
+const fill = new THREE.DirectionalLight(0xffffff, 0.6); fill.position.set(-4, 2, -3); scene.add(fill);
+
+function jacketColor(T) {                     // blue (cold) through purple to red (hot) over the slider range 270-450 K
+  const f = Math.min(1, Math.max(0, (T - 270) / 180));
+  return new THREE.Color().setHSL((215 + f * 145) / 360, 0.72, 0.5);
+}
+const lowerHalf = (radius) => new THREE.SphereGeometry(radius, 48, 16, 0, 2 * Math.PI, Math.PI / 2, Math.PI / 2);
+const glass = new THREE.MeshStandardMaterial({ color: 0xa9c7e8, transparent: true, opacity: 0.16, side: THREE.DoubleSide, depthWrite: false, roughness: 0.15, metalness: 0.1 });
+const steel = new THREE.MeshStandardMaterial({ color: 0x6b7280, roughness: 0.35, metalness: 0.75 });
+const dark = new THREE.MeshStandardMaterial({ color: 0x3b0d11, roughness: 0.5, metalness: 0.3 });
+
+// glass vessel: cylinder wall, dished bottom, steel rim
+scene.add(new THREE.Mesh(new THREE.CylinderGeometry(R, R, H, 64, 1, true), glass).translateY(H / 2));
+const dish = new THREE.Mesh(lowerHalf(R), glass); dish.scale.y = DISH; scene.add(dish);
+const rim = new THREE.Mesh(new THREE.TorusGeometry(R, 0.03, 12, 72), steel); rim.rotation.x = Math.PI / 2; rim.position.y = H; scene.add(rim);
+
+// liquid: body, dished part and free surface
+const liquidMat = new THREE.MeshStandardMaterial({ color: 0xbcd4f2, transparent: true, opacity: 0.20, depthWrite: false, roughness: 0.2 });
+scene.add(new THREE.Mesh(new THREE.CylinderGeometry(R * 0.985, R * 0.985, LEVEL, 64, 1, true), liquidMat).translateY(LEVEL / 2));
+const liquidDish = new THREE.Mesh(lowerHalf(R * 0.985), liquidMat); liquidDish.scale.y = DISH; scene.add(liquidDish);
+const surfaceMat = new THREE.MeshStandardMaterial({ color: 0x9fc0ea, transparent: true, opacity: 0.34, side: THREE.DoubleSide, depthWrite: false, roughness: 0.1 });
+const surface = new THREE.Mesh(new THREE.CircleGeometry(R * 0.985, 64), surfaceMat); surface.rotation.x = -Math.PI / 2; surface.position.y = LEVEL; scene.add(surface);
+
+// heating / cooling jacket around the lower part, with inlet and outlet nozzles
+const jcol = jacketColor(DATA.T);
+const jacketMat = new THREE.MeshStandardMaterial({ color: jcol, transparent: true, opacity: 0.30, side: THREE.DoubleSide, depthWrite: false, roughness: 0.4 });
+const JR = R + 0.13, JTOP = 1.30;
+scene.add(new THREE.Mesh(new THREE.CylinderGeometry(JR, JR, JTOP, 64, 1, true), jacketMat).translateY(JTOP / 2));
+const jacketDish = new THREE.Mesh(lowerHalf(JR), jacketMat); jacketDish.scale.y = DISH * 1.15; scene.add(jacketDish);
+const jacketRim = new THREE.Mesh(new THREE.TorusGeometry(JR, 0.025, 10, 72), new THREE.MeshStandardMaterial({ color: jcol, roughness: 0.4 }));
+jacketRim.rotation.x = Math.PI / 2; jacketRim.position.y = JTOP; scene.add(jacketRim);
+for (const [y, side] of [[1.05, 1], [0.15, -1]]) {
+  const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 0.38, 20), steel);
+  nozzle.rotation.z = Math.PI / 2; nozzle.position.set(side * (JR + 0.17), y, 0); scene.add(nozzle);
+}
+
+// stirrer: motor, bridge, shaft and a four-blade impeller that turns
+const bridge = new THREE.Mesh(new THREE.BoxGeometry(2 * R + 0.3, 0.07, 0.2), steel); bridge.position.y = H + 0.035; scene.add(bridge);
+const motor = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.34, 0.36), dark); motor.position.y = H + 0.24; scene.add(motor);
+const stirrer = new THREE.Group(); scene.add(stirrer);
+const shaftLen = H + 0.07 - IMPELLER_Y;
+stirrer.add(new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, shaftLen, 16), steel).translateY(IMPELLER_Y + shaftLen / 2));
+stirrer.add(new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.14, 20), steel).translateY(IMPELLER_Y));
+for (let i = 0; i < 4; i++) {
+  const blade = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.17, 0.028), steel);
+  const a = i * Math.PI / 2; blade.position.set(0.25 * Math.cos(a), IMPELLER_Y, -0.25 * Math.sin(a)); blade.rotation.y = a; stirrer.add(blade);
+}
+// four wall baffles, as in a real stirred tank
+for (let i = 0; i < 4; i++) {
+  const a = Math.PI / 4 + i * Math.PI / 2;
+  const baffle = new THREE.Mesh(new THREE.BoxGeometry(0.13, 1.45, 0.02), steel);
+  baffle.position.set(0.9 * Math.cos(a), 0.85, -0.9 * Math.sin(a)); baffle.rotation.y = a; scene.add(baffle);
+}
+// three legs and the floor
+for (let i = 0; i < 3; i++) {
+  const a = Math.PI / 6 + i * 2 * Math.PI / 3;
+  const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 0.75, 12), steel);
+  leg.position.set(1.0 * Math.cos(a), -0.42, 1.0 * Math.sin(a)); scene.add(leg);
+}
+const floorMesh = new THREE.Mesh(new THREE.CircleGeometry(1.75, 64), new THREE.MeshStandardMaterial({ color: 0xe5e7eb, roughness: 0.9 }));
+floorMesh.rotation.x = -Math.PI / 2; floorMesh.position.y = -0.8; scene.add(floorMesh);
+
+// particles: A = red sphere, B = blue cube, so the two never rely on colour alone
+const meshA = new THREE.InstancedMesh(new THREE.SphereGeometry(0.045, 14, 10), new THREE.MeshStandardMaterial({ color: 0xb91c1c, roughness: 0.35 }), N_PARTICLES);
+const meshB = new THREE.InstancedMesh(new THREE.BoxGeometry(0.075, 0.075, 0.075), new THREE.MeshStandardMaterial({ color: 0x2563eb, roughness: 0.35 }), N_PARTICLES);
+meshA.frustumCulled = false; meshB.frustumCulled = false; scene.add(meshA); scene.add(meshB);
+const dummy = new THREE.Object3D(), pos = new THREE.Vector3(), HIDE = new THREE.Matrix4().makeScale(0, 0, 0);
+
+function placeParticles(X) {
+  particles.forEach((p, i) => {
+    particleXYZ(p, pos); dummy.position.copy(pos); dummy.rotation.set(p.spin, p.spin * 0.7, 0); dummy.updateMatrix();
+    if (X > p.u) { meshB.setMatrixAt(i, dummy.matrix); meshA.setMatrixAt(i, HIDE); }
+    else { meshA.setMatrixAt(i, dummy.matrix); meshB.setMatrixAt(i, HIDE); }
+  });
+  meshA.instanceMatrix.needsUpdate = true; meshB.instanceMatrix.needsUpdate = true;
+}
+
+// ---- drawing one frame
+function sig(v, n) { return v === null ? "diverged" : (Math.abs(v) >= 1000 || (Math.abs(v) < 0.001 && v !== 0) ? v.toExponential(2) : (+v.toPrecision(n)).toString()).replace("-", "−"); }
+function render() {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (w === 0 || h === 0) return false;                         // tab not visible yet
+  if (renderer.domElement.width !== Math.round(w * renderer.getPixelRatio()) || renderer.domElement.height !== Math.round(h * renderer.getPixelRatio())) {
+    renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix();
+  }
+  const dist = DIST * Math.max(1, 0.95 / camera.aspect);        // step back on tall, narrow screens
+  camera.position.set(TARGET.x + dist * Math.sin(state.pol) * Math.sin(state.az), TARGET.y + dist * Math.cos(state.pol), TARGET.z + dist * Math.sin(state.pol) * Math.cos(state.az));
+  camera.lookAt(TARGET);
+
+  const cur = current();
+  const bad = cur.C === null || cur.X > 1 + 1e-9 || cur.X < -1e-9;
+  const X = cur.X === null ? state.lastX : Math.min(1, Math.max(0, cur.X));
+  state.lastX = X;
+  placeParticles(X);
+  liquidMat.color.set(bad ? 0xf3a6a6 : 0xbcd4f2); surfaceMat.color.set(bad ? 0xee8f8f : 0x9fc0ea);
+  renderer.render(scene, camera);
+
+  const nB = countB(X);
+  document.getElementById("nA").textContent = "A unreacted: " + (N_PARTICLES - nB);
+  document.getElementById("nB").textContent = "B formed: " + nB;
+  document.getElementById("r_t").textContent = state.tau.toFixed(DATA.tEnd >= 50 ? 1 : 2);
+  document.getElementById("r_c").textContent = sig(cur.C, 4);
+  document.getElementById("r_x").textContent = cur.X === null ? "diverged" : (cur.X * 100).toFixed(1).replace("-", "−");
+  document.getElementById("r_r").textContent = sig(cur.rate, 3);
+  document.getElementById("scrub").value = Math.round(1000 * state.tau / DATA.tEnd);
+  const banner = document.getElementById("banner");
+  if (cur.C === null) { banner.style.display = "block"; banner.textContent = "✕ " + state.source + " has diverged at this step size. No physical state to show."; }
+  else if (bad) { banner.style.display = "block"; banner.textContent = "✕ Non-physical result from " + state.source + ": C_A = " + cur.C.toFixed(3) + " mol/L is outside 0 to C_A0."; }
+  else banner.style.display = "none";
+  return true;
+}
+
+// ---- animation loop: reaction time advances only while playing
+function frame(now) {
+  const dt = state.last === null ? 0 : Math.min(0.05, (now - state.last) / 1000);
+  state.last = now;
+  const visible = canvas.clientWidth > 0;
+  if (visible && !state.started) {                              // first time the tab is opened
+    state.started = true;
+    if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) setPlaying(true);
+    render();
+  }
+  if (visible && state.playing) {
+    state.tau += dt * state.speed * DATA.tEnd / RUN_SECONDS;
+    stirrer.rotation.y += dt * state.speed * 5;
+    if (state.autoRotate) state.az += dt * 0.12;
+    moveParticles(dt);
+    if (state.tau >= DATA.tEnd) { state.tau = DATA.tEnd; setPlaying(false); }
+    render();
+  }
+  requestAnimationFrame(frame);
+}
+function setPlaying(on) {
+  state.playing = on;
+  document.getElementById("play").textContent = on ? "Pause" : (state.tau >= DATA.tEnd ? "Replay" : "Play");
+}
+
+// ---- controls
+document.getElementById("play").addEventListener("click", () => { if (!state.playing && state.tau >= DATA.tEnd) state.tau = 0; setPlaying(!state.playing); render(); });
+document.getElementById("restart").addEventListener("click", () => { state.tau = 0; setPlaying(false); render(); });
+document.getElementById("scrub").addEventListener("input", e => { state.tau = DATA.tEnd * e.target.value / 1000; setPlaying(false); render(); });
+document.getElementById("speed").addEventListener("change", e => { state.speed = parseFloat(e.target.value); });
+document.getElementById("resetview").addEventListener("click", () => { state.az = 0.7; state.pol = 1.18; state.autoRotate = true; render(); });
+const srcBox = document.getElementById("sources");
+for (const name of ["Exact", "Euler", "Heun", "RK4"]) {
+  const b = document.createElement("button"); b.textContent = name; b.setAttribute("aria-pressed", name === state.source);
+  b.addEventListener("click", () => { state.source = name; for (const o of srcBox.querySelectorAll("button")) o.setAttribute("aria-pressed", o.textContent === name); render(); });
+  srcBox.appendChild(b);
+}
+// drag to rotate the camera around the vessel
+let drag = null;
+canvas.addEventListener("pointerdown", e => { drag = { x: e.clientX, y: e.clientY }; canvas.setPointerCapture(e.pointerId); canvas.classList.add("dragging"); state.autoRotate = false; });
+canvas.addEventListener("pointermove", e => {
+  if (!drag) return;
+  state.az -= (e.clientX - drag.x) * 0.008;
+  state.pol = Math.min(1.5, Math.max(0.35, state.pol - (e.clientY - drag.y) * 0.006));
+  drag = { x: e.clientX, y: e.clientY }; render();
+});
+for (const ev of ["pointerup", "pointercancel"]) canvas.addEventListener(ev, () => { drag = null; canvas.classList.remove("dragging"); });
+window.addEventListener("resize", render);
+
+document.getElementById("ttl").textContent = "Batch reactor, " + (DATA.order === 1 ? "A → B" : "2A → B");
+document.getElementById("jlab").textContent = "Jacket " + DATA.T.toFixed(0) + " K";
+document.getElementById("jsw").style.background = "#" + jcol.getHexString();
+
+window.__reactor3d = { state: state, current: current, countB: () => countB(Math.min(1, Math.max(0, current().X))), render: render, N: N_PARTICLES };
+render();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
+"""
+
+
+def json_list(values) -> list:
+    """Plain Python list for JSON; values after a divergence (NaN) become null."""
+    return [float(v) if np.isfinite(v) else None for v in values]
+
+
+def show_reactor(template: str, fallback_height: int):
+    """Send the computed profiles to an animated reactor page and display it."""
+    payload = {
+        "C0": C_A0, "k": k_T, "order": order, "T": T, "tEnd": t_end,
+        "series": {
+            "Exact": {"t": json_list(t_fine), "C": json_list(C_exact_fine)},
+            "Euler": {"t": json_list(t_vals), "C": json_list(C_euler)},
+            "Heun": {"t": json_list(t_vals), "C": json_list(C_heun)},
+            "RK4": {"t": json_list(t_vals), "C": json_list(C_rk4)},
+        },
+    }
+    page = template.replace("__PAYLOAD__", json.dumps(payload))
+    if hasattr(st, "iframe"):          # current Streamlit
+        st.iframe(page, height="content")
+    else:                              # older Streamlit
+        components.html(page, height=fallback_height)
+
+
 AXIS_NOTE = "An unstable method leaves the plotted range here. The y-axis is limited so the other curves stay readable."
 
-tab_profiles, tab_rate, tab_verify, tab_model, tab_data = st.tabs(
-    ["Concentration and conversion", "Reaction rate", "Verification", "Model and methods", "Data"]
+tab_live, tab_3d, tab_profiles, tab_rate, tab_verify, tab_model, tab_data = st.tabs(
+    ["Live reactor", "3D reactor", "Concentration and conversion", "Reaction rate", "Verification", "Model and methods", "Data"]
 )
+
+with tab_3d:
+    show_reactor(REACTOR_3D_HTML, fallback_height=640)
+    st.caption(
+        "Drag the vessel to rotate it. The 300 particles are an illustration, not a molecular simulation: spheres are "
+        "A, cubes are B, and the share shown as B always equals the conversion computed by the selected solver. "
+        "The jacket colour runs from blue to red with temperature."
+    )
+
+with tab_live:
+    show_reactor(REACTOR_HTML, fallback_height=660)
+    st.caption(
+        "The 240 particles are an illustration, not a molecular simulation: the share shown as B always equals "
+        "the conversion computed by the selected solver. Between two solver time points the value is interpolated "
+        "linearly. Choose Euler, Heun or RK4 under Follow to watch what that method predicts at the current Δt."
+    )
 
 with tab_profiles:
     c1, c2 = st.columns(2)

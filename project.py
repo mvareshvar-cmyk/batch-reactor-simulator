@@ -393,8 +393,6 @@ FIRST, SECOND = "First order (A → B)", "Second order (2A → B)"
 PRESETS = {
     "First order, standard": dict(order=FIRST, C_A0=2.0, k_ref=0.12, T=315.0, E_a=25.0, t_end=30.0, dt=1.0),
     "Second order (2A → B)": dict(order=SECOND, C_A0=2.5, k_ref=0.10, T=325.0, E_a=30.0, t_end=30.0, dt=0.5),
-    "Coarse step, accuracy": dict(order=FIRST, C_A0=2.0, k_ref=0.15, T=320.0, E_a=25.0, t_end=30.0, dt=3.0),
-    "Unstable step, λ·Δt > 2": dict(order=FIRST, C_A0=2.0, k_ref=0.25, T=330.0, E_a=35.0, t_end=20.0, dt=2.5),
 }
 
 

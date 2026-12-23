@@ -45,7 +45,6 @@ CUSTOM_CSS = """
     color: #FFFFFF;
     display: flex;
     align-items: center;
-    justify-content: space-between;
     gap: 1.5rem;
     box-shadow: 0 12px 28px -6px rgba(127, 29, 29, 0.35);
     border: 1px solid rgba(245, 158, 11, 0.35);
@@ -76,17 +75,6 @@ CUSTOM_CSS = """
     color: #FFFFFF;
 }
 .hero-subtitle { font-size: 0.95rem; color: #E5E7EB; margin-top: 0.35rem; margin-bottom: 0; }
-.hero-right {
-    text-align: right;
-    border-left: 1px solid rgba(255, 255, 255, 0.18);
-    padding-left: 1.4rem;
-    min-width: 210px;
-    white-space: nowrap;
-    flex: 0 0 auto;   /* never squeezed: the title wraps instead */
-}
-.hero-inst { font-size: 0.98rem; font-weight: 700; color: #FDE68A; margin: 0; }
-.hero-dept { font-size: 0.84rem; color: #E5E7EB; margin: 0.2rem 0 0 0; }
-.hero-name { font-size: 0.84rem; color: #FCD34D; font-weight: 600; margin: 0.3rem 0 0 0; }
 
 /* KPI metric cards */
 .kpi-grid {
@@ -162,7 +150,6 @@ section[data-testid="stSidebar"] h3 { color: #FDE68A !important; padding-top: 0.
 @media (max-width: 900px) {
     .block-container { padding-top: 4rem; }
     .hero-banner { flex-direction: column; align-items: flex-start; }
-    .hero-right { border-left: none; padding-left: 0; text-align: left; white-space: normal; }
     .kpi-grid { grid-template-columns: repeat(2, 1fr); }
 }
 </style>
@@ -207,14 +194,9 @@ st.html(
                 <div class="hero-badge">Numerical Analysis for Chemical Engineers</div>
                 <h1 class="hero-title">Interactive Batch Chemical Reactor Simulator</h1>
                 <p class="hero-subtitle">
-                    Scratch-built ODE solvers (Euler, Heun &amp; RK4) with Arrhenius kinetics &amp; exact analytical verification
+                    Custom-implemented ODE solvers (Euler, Heun &amp; RK4) with Arrhenius kinetics &amp; exact analytical verification
                 </p>
             </div>
-        </div>
-        <div class="hero-right">
-            <p class="hero-inst">IIT Delhi – Abu Dhabi</p>
-            <p class="hero-dept">Chemical Engineering</p>
-            <p class="hero-name">Vareshvar Muruga • 25A1CHEB0114</p>
         </div>
     </div>
     """
@@ -255,7 +237,7 @@ def analytical_solution(t: np.ndarray, C_A0: float, k: float, order: int) -> np.
 
 
 # ---------------------------------------------------------
-# 2. SCRATCH-BUILT NUMERICAL ODE SOLVERS
+# 2. CUSTOM-IMPLEMENTED NUMERICAL ODE SOLVERS
 # ---------------------------------------------------------
 DIVERGENCE_FACTOR = 1.0e6  # a run is abandoned once |C_A| exceeds this many times C_A0
 
